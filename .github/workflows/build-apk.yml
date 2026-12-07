@@ -1,1 +1,40 @@
-
+name: SSP100 Core Test APK (debug only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['SSP100_CORE_TEST.zip']
+permissions:
+  contents: read
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Extract core test source
+        run: |
+          mkdir -p core
+          unzip -q SSP100_CORE_TEST.zip -d core
+      - name: Test and prepare Android
+        working-directory: core
+        run: |
+          npm ci
+          npm test
+          npx cap add android
+          npx cap sync android
+          chmod +x android/gradlew
+      - name: Build test APK
+        working-directory: core/android
+        run: ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SSP100-core-test-debug
+          path: core/android/app/build/outputs/apk/debug/app-debug.apk
+          
