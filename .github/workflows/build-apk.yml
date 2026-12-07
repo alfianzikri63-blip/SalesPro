@@ -1,14 +1,18 @@
-name: SSP100 Cloud Test APK (debug only)
+name: Smart Sales Pro APK
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['SSP100_CLOUD_TEST.zip']
+    paths: ['SSP*.zip', '.github/workflows/build-apk.yml']
 permissions:
-  contents: read
+  contents: write
+concurrency:
+  group: ssp-apk
+  cancel-in-progress: false
 jobs:
-  debug:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -18,22 +22,91 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Extract core test source
+      - name: Select source and signing mode
+        env:
+          KS_B64: ${{ secrets.SSP_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.SSP_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SSP_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.SSP_KEY_PASSWORD }}
+        shell: bash
         run: |
-          mkdir -p core
-          unzip -q SSP100_CLOUD_TEST.zip -d core
-      - name: Test and prepare Android
-        working-directory: core
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, zipfile, stat, json
+          files=[(int(m.group(1)), p) for p in pathlib.Path('.').glob('SSP*.zip') if (m:=re.fullmatch(r'SSP(\d+)\.zip',p.name))]
+          if not files: raise SystemExit('Upload SSP101.zip (or newer numeric SSP ZIP)')
+          code,archive=max(files)
+          with zipfile.ZipFile(archive) as z:
+            if sum(i.file_size for i in z.infolist())>200_000_000: raise SystemExit('ZIP too large')
+            for i in z.infolist():
+              p=pathlib.PurePosixPath(i.filename)
+              if p.is_absolute() or '..' in p.parts or '\\' in i.filename or stat.S_ISLNK(i.external_attr>>16): raise SystemExit('Unsafe ZIP')
+            z.extractall('source')
+          v=json.loads(pathlib.Path('source/version.json').read_text())
+          if v['code']!=code or not re.fullmatch(r'\d+\.\d+\.\d+',v['version']): raise SystemExit('Version mismatch')
+          PY
+          if [[ -n "$KS_B64" && -n "$KS_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+            echo 'SSP_MODE=release' >> "$GITHUB_ENV"
+          elif [[ -z "$KS_B64$KS_PASS$KEY_ALIAS$KEY_PASS" ]]; then
+            echo 'SSP_MODE=debug' >> "$GITHUB_ENV"
+          else
+            echo 'Configure all four SSP signing secrets, or none for debug'; exit 1
+          fi
+      - name: Prepare and test
+        working-directory: source
         run: |
+          set -euo pipefail
           npm ci
           npm test
+          python3 -m venv "$RUNNER_TEMP/ssp-python"
+          "$RUNNER_TEMP/ssp-python/bin/pip" install Pillow==11.3.0
+          python3 - <<'PY'
+          import json,os,pathlib
+          p=pathlib.Path('capacitor.config.json');d=json.loads(p.read_text());d['appId']='com.ssp.pro' if os.environ['SSP_MODE']=='release' else 'com.ssp.pro.test';p.write_text(json.dumps(d))
+          PY
           npx cap add android
+          "$RUNNER_TEMP/ssp-python/bin/python" scripts/prepare-android.py
           npx cap sync android
           chmod +x android/gradlew
-      - name: Build test APK
-        working-directory: core/android
+      - name: Build debug APK
+        if: env.SSP_MODE == 'debug'
+        working-directory: source/android
         run: ./gradlew assembleDebug
       - uses: actions/upload-artifact@v4
+        if: env.SSP_MODE == 'debug'
         with:
-          name: SSP100-cloud-test-debug
-          path: core/android/app/build/outputs/apk/debug/app-debug.apk
+          name: SSP-debug
+          path: source/android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Build unsigned release
+        if: env.SSP_MODE == 'release'
+        working-directory: source/android
+        run: ./gradlew assembleRelease
+      - name: Sign release
+        env:
+          KS_B64: ${{ secrets.SSP_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.SSP_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SSP_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.SSP_KEY_PASSWORD }}
+        if: env.SSP_MODE == 'release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/ssp.jks"' EXIT
+          printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/ssp.jks"
+          TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$TOOLS/zipalign" -f -P 16 4 source/android/app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/ssp-aligned.apk"
+          "$TOOLS/apksigner" sign --ks "$RUNNER_TEMP/ssp.jks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KS_PASS --key-pass env:KEY_PASS --out SmartSalesPro.apk "$RUNNER_TEMP/ssp-aligned.apk"
+          "$TOOLS/apksigner" verify --verbose --print-certs SmartSalesPro.apk
+      - name: Publish signed release
+        if: env.SSP_MODE == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./source/version.json').version")
+          CODE=$(node -p "require('./source/version.json').code")
+          if gh release view "v$VERSION" >/dev/null 2>&1; then echo 'Release already exists. Increase version before publishing.'; exit 1; fi
+          node -e "const v=require('./source/version.json'); console.log('SSP_VERSION_CODE='+v.code+'\nSSP_PACKAGE_ID=com.ssp.pro\n\n'+v.notes)" > release-notes.txt
+          sha256sum SmartSalesPro.apk > SmartSalesPro.apk.sha256
+          gh release create "v$VERSION" SmartSalesPro.apk SmartSalesPro.apk.sha256 --title "Smart Sales Pro $VERSION" --notes-file release-notes.txt --latest
